@@ -1018,6 +1018,7 @@ async function loadMacroIndicatorsFromDB() {
 }
 
 function formatMacroValue(symbol, price) {
+  if (symbol === 'CNN-FNG') return `${Math.round(price)} ${fngRatingLabel(price)}`;
   if (['^TNX','^FVX','^IRX','^TYX'].includes(symbol)) return price.toFixed(2) + '%';
   if (symbol === 'KRW=X') return '₩' + Math.round(price).toLocaleString('ko-KR');
   if (symbol === 'JPY=X') return price.toFixed(2) + '¥';
@@ -1330,7 +1331,10 @@ async function fetchMacroBar() {
       const state = data.change > 0 ? 'up' : data.change < 0 ? 'down' : 'flat';
       el.querySelector('.mc-val').textContent = formatMacroValue(symbol, data.price);
       const changeEl = el.querySelector('.mc-change');
-      changeEl.textContent = `${sign}${data.change_pct.toFixed(2)}%`;
+      // Fear & Greed는 0~100 점수라 변화율(%)보다 점수 차이(pt)가 의미 있음
+      changeEl.textContent = symbol === 'CNN-FNG'
+        ? `${sign}${data.change.toFixed(1)}pt`
+        : `${sign}${data.change_pct.toFixed(2)}%`;
       changeEl.className = `mc-change ${state}`;
     } catch {}
   }));
@@ -2126,6 +2130,7 @@ function renderCardData(card, data) {
 }
 
 function formatPrice(val, currency) {
+  if (currency === '') return val.toFixed(1);   // 통화 없는 지수(Fear & Greed 점수 등)
   if (currency === 'KRW') {
     return '₩' + Math.round(val).toLocaleString('ko-KR');
   }
@@ -2380,7 +2385,7 @@ function initModal() {
 
 async function openChart(symbol) {
   currentChartSymbol = symbol;
-  const stock = stocks.find(s => s.symbol === symbol) || { symbol, name: '', currency: 'USD' };
+  const stock = stocks.find(s => s.symbol === symbol) || { symbol, name: '', currency: symbol === 'CNN-FNG' ? '' : 'USD' };
 
   document.getElementById('modalSymbol').textContent = symbol;
   document.getElementById('modalName').textContent = stock.name || '';
@@ -2412,7 +2417,7 @@ async function openChart(symbol) {
 const PERIOD_LABEL = { '5d': '5일', '1mo': '1개월', '3mo': '3개월', '1y': '1년' };
 
 async function loadChart(symbol, period) {
-  const stock = stocks.find(s => s.symbol === symbol) || { currency: 'USD' };
+  const stock = stocks.find(s => s.symbol === symbol) || { currency: symbol === 'CNN-FNG' ? '' : 'USD' };
   const statsEl = document.getElementById('modalStats');
   statsEl.innerHTML = '<span class="stats-from" style="color:var(--muted)">로딩 중...</span>';
 
@@ -4456,6 +4461,17 @@ function mmCatAvgReturn(cat, key = '7d') {
   return vals.reduce((a, b) => a + b, 0) / vals.length;
 }
 
+// 원화 환산 시총 → "28조" / "3.2조" / "8,500억" (ETF는 순자산 기준이라 라벨만 다름)
+function mmCapLabel(stock) { return stock.marketCapIsAum ? '순자산' : '시총'; }
+function mmFmtCap(v) {
+  if (v == null) return `<span class="mm-cap-val">—</span>`;
+  let txt;
+  if (v >= 1e13)      txt = `${Math.round(v / 1e12).toLocaleString('ko-KR')}조`;
+  else if (v >= 1e12) txt = `${(v / 1e12).toFixed(1)}조`;
+  else                txt = `${Math.max(1, Math.round(v / 1e8)).toLocaleString('ko-KR')}억`;
+  return `<span class="mm-cap-val">${txt}</span>`;
+}
+
 function mmFmtDrawdown(v) {
   if (v == null) return `<span class="mm-dd-val">—</span>`;
   if (v >= -0.05) return `<span class="mm-dd-val">고점</span>`;
@@ -4494,7 +4510,7 @@ function mmMakeStockEl(stock) {
       <div class="mm-tags mm-tags-editable" title="클릭하여 태그 수정">
         ${stock.tags?.length ? stock.tags.map(t=>`<span class="mm-tag">${t}</span>`).join('') : '<span class="mm-tags-hint">+ 태그 추가</span>'}
       </div>
-      <div class="mm-dd-row"><span class="mm-dd-lbl">고점대비</span>${mmFmtDrawdown(stock.drawdownPct)}</div>
+      <div class="mm-dd-row"><span class="mm-dd-lbl">${mmCapLabel(stock)}</span>${mmFmtCap(stock.marketCapKrw)}<span class="mm-dd-lbl mm-dd-gap">고점대비</span>${mmFmtDrawdown(stock.drawdownPct)}</div>
       <div class="mm-dd-row"><span class="mm-dd-lbl">RSI</span>${mmFmtRsi(stock.rsi)}</div>
       <div class="mm-metrics">
         <div class="mm-returns">
@@ -4598,7 +4614,10 @@ function mmUpdateHighlightCount() {
 }
 
 function mmMakeCatEl(cat) {
+  // 기본은 시총 큰 순 (시총 없는 종목은 기존 순서대로 맨 뒤). 헤더 버튼으로 수동 순서 전환 가능
+  const manualOrder = cat.sort === 'manual';
   const catStocks = mmData.stocks.filter(s => s.categoryId === cat.id);
+  if (!manualOrder) catStocks.sort((a, b) => (b.marketCapKrw ?? -1) - (a.marketCapKrw ?? -1));
   const div = document.createElement('div');
   div.className = 'mm-cat-node';
   div.dataset.mmId = cat.id;
@@ -4613,11 +4632,22 @@ function mmMakeCatEl(cat) {
       <span class="mm-cat-name" data-click-id="${cat.id}" data-click-type="cat">${cat.name}</span>
       <span class="mm-cat-trend" title="분류 평균 1일 수익률">${mmFmtRet(mmCatAvgReturn(cat, '1d'))}<span class="mm-cat-trend-lbl">1d</span></span>
       <span class="mm-cat-trend" title="분류 평균 7일 수익률">${mmFmtRet(catAvgRet)}<span class="mm-cat-trend-lbl">7d</span></span>
+      <button class="mm-cat-sort-btn${manualOrder ? '' : ' on'}" title="${manualOrder ? '수동 순서 (누르면 시총순)' : '시총 큰 순 (누르면 수동 순서)'}">${manualOrder ? '수동' : '시총순'}</button>
       <button class="mm-cat-del-btn mm-del-btn" data-del-id="${cat.id}" data-del-type="cat" title="분류 삭제">×</button>
     </div>
     <div class="mm-cat-body" id="mm-cb-${cat.id}">
       ${catStocks.length === 0 ? '<div class="mm-cat-empty">종목 없음 — 검색 후 이 분류 선택</div>' : ''}
     </div>`;
+
+  div.querySelector('.mm-cat-sort-btn').addEventListener('click', e => {
+    e.stopPropagation();
+    const c = mmData.categories.find(x => x.id === cat.id);
+    if (!c) return;
+    if (c.sort === 'manual') delete c.sort; else c.sort = 'manual';
+    mmSave();
+    document.getElementById('mmCanvas')?.querySelector(`[data-mm-id="${c.id}"]`)?.replaceWith(mmMakeCatEl(c));
+    mmRenderEdges();
+  });
 
   // Inline category name editing
   const nameEl = div.querySelector('.mm-cat-name');
@@ -4662,6 +4692,7 @@ function mmMakeCatEl(cat) {
         ${s.tags?.length ? s.tags.map(t=>`<span class="mm-tag mm-tag-sm">${t}</span>`).join('') : '<span class="mm-tags-hint">+태그</span>'}
       </div>
       <div class="mm-cs-rets">
+        <span class="mm-cs-ret"><span class="mm-cs-ret-lbl">${mmCapLabel(s)}</span>${mmFmtCap(s.marketCapKrw)}</span>
         <span class="mm-cs-ret"><span class="mm-cs-ret-lbl">고점대비</span>${mmFmtDrawdown(s.drawdownPct)}</span>
         <span class="mm-cs-ret"><span class="mm-cs-ret-lbl">RSI</span>${mmFmtRsi(s.rsi)}</span>
         <span class="mm-cs-ret"><span class="mm-cs-ret-lbl">1D</span>${mmFmtRet(r['1d'])}</span>
@@ -4671,7 +4702,7 @@ function mmMakeCatEl(cat) {
         <span class="mm-cs-ret"><span class="mm-cs-ret-lbl">1Y</span>${mmFmtRet(r['1y'])}</span>
       </div>
       <div class="mm-cs-actions">
-        <span class="mm-cs-drag-handle" title="순서 변경">⠿</span>
+        ${manualOrder ? '<span class="mm-cs-drag-handle" title="순서 변경">⠿</span>' : ''}
         <button class="mm-cs-move-btn" title="분류 변경">↔</button>
         <button class="mm-cs-del-btn mm-del-btn" data-del-id="${s.id}" data-del-type="stock" title="제거">×</button>
         ${mmSignalBtnHtml(s)}
@@ -4865,6 +4896,7 @@ async function mmFetchReturns(stockId, symbol) {
     else if (s.drawdownPct === undefined) s.drawdownPct = null;
     if ('rsi' in ath) s.rsi = ath.rsi;
     else if (s.rsi === undefined) s.rsi = null;
+    if ('market_cap_krw' in ath) { s.marketCapKrw = ath.market_cap_krw; s.marketCapIsAum = !!ath.market_cap_is_aum; }
     // 수익률은 열 때마다 새로 받는 표시용 값이라 저장하지 않음
     // (종목마다 전체 마인드맵을 저장하면 그 사이 다른 곳에서 추가한 종목을 덮어씀)
     // Re-render the affected element — 단, 지금 드래그/롱프레스 중인 카드라면

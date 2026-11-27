@@ -4057,3 +4057,24 @@ main {
 @media (pointer: coarse) { .mc-panel-head .liq-help-icon { width: 24px; height: 24px; font-size: 0.9rem; } }
 /* 설명 툴팁: 지표 설명의 줄바꿈(\n) 반영 */
 .sa-help-tooltip { white-space: pre-line; max-width: 300px; }
+
+/* 마인드맵 시총(원화 환산) — 고점대비 왼쪽 */
+.mm-cap-val { font-size: 9px; font-weight: 700; color: var(--text); white-space: nowrap; }
+.mm-dd-gap { margin-left: 6px; }
+
+/* 분류 헤더: 종목 정렬 전환 (시총순 ↔ 수동) */
+.mm-cat-sort-btn {
+  flex-shrink: 0;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid rgba(0,0,0,0.25);
+  border-radius: 4px;
+  background: rgba(255,255,255,0.55);
+  color: #222;
+  font-size: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mm-cat-sort-btn.on { background: rgba(0,0,0,0.65); color: #fff; border-color: transparent; }
+@media (pointer: coarse) { .mm-cat-sort-btn { height: 24px; padding: 0 7px; font-size: 10px; } }

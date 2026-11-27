@@ -271,6 +271,11 @@ def _fetch_price(symbol: str) -> dict:
 @app.get("/api/price/{symbol}")
 async def get_price(symbol: str):
     symbol = symbol.upper()
+    if symbol == FNG_SYMBOL:
+        try:
+            return await _fetch_fng_price()
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Fear & Greed 조회 실패: {e}")
     cached = cache_get(f"price:{symbol}", 30)
     if cached is not None:
         return cached
@@ -314,13 +319,50 @@ def _fetch_ath(symbol: str) -> dict:
     price = _clean_num(ticker.fast_info.last_price) or float(hist['Close'].iloc[-1])
     drawdown_pct = round((price - ath) / ath * 100, 2) if ath else None
     rsi_val = _calc_rsi(hist['Close'])
+    cap_krw, cap_is_aum = _market_cap_krw(ticker)
     return {
         "symbol": symbol,
         "ath": round(ath, 4),
         "price": round(price, 4),
         "drawdown_pct": drawdown_pct,
         "rsi": round(rsi_val, 1) if rsi_val is not None else None,
+        "market_cap_krw": cap_krw,
+        "market_cap_is_aum": cap_is_aum,
     }
+
+
+def _fx_to_krw(currency: str):
+    """통화 → 원화 환율 (1시간 캐시). KRW는 1."""
+    currency = (currency or 'USD').upper()
+    if currency == 'KRW':
+        return 1.0
+    key = f"fx-krw:{currency}"
+    cached = cache_get(key, 3600)
+    if cached is not None:
+        return cached
+    rate = _clean_num(yf.Ticker(f"{currency}KRW=X").fast_info.last_price)
+    if rate:
+        cache_set(key, rate)
+    return rate
+
+
+def _market_cap_krw(ticker):
+    """시가총액을 원화로 환산. ETF는 시총이 없어 순자산(AUM)으로 대신하고 플래그로 표시.
+    → (원화 금액 | None, is_aum)"""
+    try:
+        fi = ticker.fast_info
+        cap = _clean_num(fi.market_cap)
+        is_aum = False
+        if not cap:
+            # fast_info에 시총이 없는 ETF만 느린 info 조회
+            cap = _clean_num(ticker.info.get('totalAssets'))
+            is_aum = bool(cap)
+        if not cap:
+            return None, False
+        rate = _fx_to_krw(fi.currency)
+        return (round(cap * rate) if rate else None), is_aum
+    except Exception:
+        return None, False
 
 
 @app.get("/api/ath/{symbol}")
@@ -386,6 +428,11 @@ def _fetch_chart(symbol: str, period: str, start: str = None, end: str = None) -
 @app.get("/api/chart/{symbol}")
 async def get_chart(symbol: str, period: str = "1mo", start: str = None, end: str = None):
     symbol = symbol.upper()
+    if symbol == FNG_SYMBOL:
+        try:
+            return await _fetch_fng_chart(period)
+        except Exception as e:
+            raise HTTPException(status_code=404, detail=str(e))
     cache_key = f"chart:{symbol}:{period}:{start}:{end}"
     cached = cache_get(cache_key, 300)
     if cached is not None:
@@ -754,6 +801,7 @@ MACRO_INDICATORS = [
     {"symbol": "EURUSD=X", "name": "유로/달러",           "category": "환율"},
     {"symbol": "^VIX",     "name": "VIX 공포지수",        "category": "심리"},
     {"symbol": "^MOVE",    "name": "MOVE 채권변동성",      "category": "심리"},
+    {"symbol": "CNN-FNG",  "name": "Fear & Greed 지수 (CNN)", "category": "심리"},
     {"symbol": "GC=F",     "name": "금 선물",             "category": "원자재"},
     {"symbol": "CL=F",     "name": "WTI 원유",            "category": "원자재"},
     {"symbol": "NG=F",     "name": "천연가스",            "category": "원자재"},
@@ -1059,6 +1107,60 @@ def _fetch_yf_daily_closes(symbol: str, period: str) -> list:
         return []
 
 
+FNG_SYMBOL = "CNN-FNG"   # 야후 티커가 아닌 가상 심볼 — 가격·차트 API에서 CNN 데이터로 분기
+_CNN_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
+    'Referer': 'https://edition.cnn.com/',
+}
+
+
+async def _fetch_fng_price() -> dict:
+    """대시보드 지표 칩용 현재 Fear & Greed 점수와 전일 대비 변화 (5분 캐시)."""
+    cached = cache_get("fear-greed-now", 300)
+    if cached is not None:
+        return cached
+    async with httpx.AsyncClient(timeout=20, headers=_CNN_HEADERS) as client:
+        r = await client.get("https://production.dataviz.cnn.io/index/fearandgreed/graphdata")
+        r.raise_for_status()
+        cur = r.json()['fear_and_greed']
+    score, prev = float(cur['score']), float(cur['previous_close'])
+    data = {
+        "symbol": FNG_SYMBOL,
+        "price": round(score, 1),
+        "change": round(score - prev, 1),
+        "change_pct": round((score - prev) / prev * 100, 2) if prev else 0.0,
+        "currency": "",
+        "rating": cur.get('rating'),
+    }
+    cache_set("fear-greed-now", data)
+    return data
+
+
+_FNG_CHART_DAYS = {'1d': 7, '5d': 10, '1mo': 31, '3mo': 92, '6mo': 183, '1y': 366, '3y': 1096, '5y': 1830}
+
+
+async def _fetch_fng_chart(period: str) -> dict:
+    """차트 모달용 — 일별 점수를 캔들 형식(시가=전일값, 종가=당일값)으로 변환."""
+    hist = await _fetch_fear_greed_history()
+    start = (datetime.date.today() - datetime.timedelta(days=_FNG_CHART_DAYS.get(period, 31))).isoformat()
+    days = sorted(hist)
+    out = {"dates": [], "open": [], "high": [], "low": [], "close": []}
+    prev = None
+    for d in days:
+        v = round(hist[d], 1)
+        if d >= start:
+            o = prev if prev is not None else v
+            out["dates"].append(d)
+            out["open"].append(o)
+            out["high"].append(max(o, v))
+            out["low"].append(min(o, v))
+            out["close"].append(v)
+        prev = v
+    if not out["dates"]:
+        raise ValueError("Fear & Greed 데이터 없음")
+    return out
+
+
 async def _fetch_fear_greed_history() -> dict:
     """CNN Fear & Greed 일별 값 {YYYY-MM-DD: 0~100}. 5년치를 한 번에 받아 1시간 캐시.
     (CNN은 2021년 이전 시작일을 주면 500을 반환하므로 최근 5년으로 제한)"""
@@ -1067,11 +1169,7 @@ async def _fetch_fear_greed_history() -> dict:
         return cached
     start = (datetime.date.today() - datetime.timedelta(days=5 * 365 + 10)).isoformat()
     url = f"https://production.dataviz.cnn.io/index/fearandgreed/graphdata/{start}"
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
-        'Referer': 'https://edition.cnn.com/',
-    }
-    async with httpx.AsyncClient(timeout=20, headers=headers) as client:
+    async with httpx.AsyncClient(timeout=20, headers=_CNN_HEADERS) as client:
         r = await client.get(url)
         r.raise_for_status()
         rows = r.json()['fear_and_greed_historical']['data']
